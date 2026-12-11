@@ -1,0 +1,3 @@
+# The scripts run in bash (WSL / Linux): keep LF even where
+# core.autocrlf would check them out with CRLF.
+*.sh text eol=lf
