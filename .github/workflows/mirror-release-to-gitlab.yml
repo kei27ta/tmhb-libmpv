@@ -1,0 +1,175 @@
+name: Mirror release to GitLab
+
+# GitHub releases (title, notes) are not part of git, so the branch
+# and tag mirror does not carry them: this creates or updates the
+# matching GitLab release through the GitLab API, and copies the
+# attached files (see the last step). GitLab has no pre-release
+# flag.
+#
+# A release saved without changes sends no `edited` event, so an
+# existing release can also be copied by running this workflow by
+# hand with its tag.
+#
+# GITLAB_TOKEN needs the `api` and `write_repository` scopes.
+
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the GitHub release to copy
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Publishing a release can start more than one run (published, then
+# edited). Runs for the same tag wait for each other, so a later run
+# sees the links the earlier one made and skips those files instead of
+# uploading them again.
+concurrency:
+  group: mirror-release-to-gitlab-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # The release comes from the event, or for a manual run from the
+      # GitHub API. It is kept as JSON so the title and notes never go
+      # through the shell.
+      - name: Read the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            # Spaces around a pasted tag are dropped.
+            input=$(printf '%s' "$INPUT_TAG" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+            echo "Requested tag: [${input}]"
+            tag=$(printf '%s' "$input" | jq -sRr @uri)
+            if ! gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" > "$RUNNER_TEMP/release.json"; then
+              echo "No published GitHub release has this tag. Release tags:" >&2
+              gh api "repos/${GITHUB_REPOSITORY}/releases" --jq '.[] | select(.draft | not) | .tag_name' >&2
+              exit 1
+            fi
+          else
+            jq '.release' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/release.json"
+          fi
+          echo "Release tag: $(jq -r '.tag_name' "$RUNNER_TEMP/release.json")"
+
+      # The GitLab release needs its tag there first.
+      - name: Push the tag to GitLab
+        env:
+          GITLAB_USERNAME: ${{ secrets.GITLAB_USERNAME }}
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: |
+          set -eu
+          tag=$(jq -r '.tag_name' "$RUNNER_TEMP/release.json")
+          repo="${GITHUB_REPOSITORY#*/}"
+          git remote add gitlab "https://${GITLAB_USERNAME}:${GITLAB_TOKEN}@gitlab.com/${GITLAB_USERNAME}/${repo}.git"
+          git push --force gitlab "refs/tags/${tag}:refs/tags/${tag}"
+
+      - name: Create or update the GitLab release
+        env:
+          GITLAB_USERNAME: ${{ secrets.GITLAB_USERNAME }}
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: |
+          set -euo pipefail
+          json="$RUNNER_TEMP/release.json"
+          tag_name=$(jq -r '.tag_name' "$json")
+          repo="${GITHUB_REPOSITORY#*/}"
+          project=$(printf '%s/%s' "$GITLAB_USERNAME" "$repo" | jq -sRr @uri)
+          tag=$(printf '%s' "$tag_name" | jq -sRr @uri)
+          api="https://gitlab.com/api/v4/projects/${project}/releases"
+          payload=$(jq '{tag_name: .tag_name,
+            name: (if (.name // "") == "" then .tag_name else .name end),
+            description: (.body // "")}' "$json")
+          status=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" "${api}/${tag}")
+          if [ "$status" = "200" ]; then
+            echo "Updating the GitLab release for ${tag_name}."
+            method=PUT
+            url="${api}/${tag}"
+          else
+            echo "Creating the GitLab release for ${tag_name}."
+            method=POST
+            url="${api}"
+          fi
+          curl --fail-with-body -s -X "$method" \
+            -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$payload" "$url" | jq '{tag_name, name, created_at}'
+
+      # GitLab releases hold links, not files: each attached file goes
+      # to the project's generic package registry (package
+      # `github-release`, version = tag) and the release links to it.
+      # A file whose link already exists is skipped, so saving the
+      # release again does not upload everything again. A replaced
+      # file with the same name is therefore not copied again; delete
+      # its link on GitLab first to copy it anew.
+      - name: Copy the attached files to GitLab
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITLAB_USERNAME: ${{ secrets.GITLAB_USERNAME }}
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: |
+          set -euo pipefail
+          json="$RUNNER_TEMP/release.json"
+          if [ "$(jq '.assets | length' "$json")" -eq 0 ]; then
+            echo "No attached files."
+            exit 0
+          fi
+          tag_name=$(jq -r '.tag_name' "$json")
+          repo="${GITHUB_REPOSITORY#*/}"
+          project=$(printf '%s/%s' "$GITLAB_USERNAME" "$repo" | jq -sRr @uri)
+          tag=$(printf '%s' "$tag_name" | jq -sRr @uri)
+          gitlab="https://gitlab.com/api/v4/projects/${project}"
+          packages="${gitlab}/packages/generic/github-release/${tag}"
+          links=$(curl --fail-with-body -s -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" \
+            "${gitlab}/releases/${tag}/assets/links?per_page=100")
+          dir="$RUNNER_TEMP/assets"
+          mkdir -p "$dir"
+          # Runs curl, prints GitLab's answer, and stops with GitLab's
+          # own message when it refuses (HTTP 300 and up).
+          gitlab_call() {
+            local what="$1"
+            shift
+            local response code body
+            response=$(curl -s -w '\n%{http_code}' -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" "$@")
+            code="${response##*$'\n'}"
+            body="${response%$'\n'*}"
+            if [ "$code" -ge 300 ]; then
+              echo "GitLab refused ${what} (HTTP ${code}): ${body}" >&2
+              exit 1
+            fi
+            echo "${what}: HTTP ${code}"
+          }
+          while IFS=$'\t' read -r id name; do
+            if printf '%s' "$links" | jq -e --arg n "$name" 'any(.[]; .name == $n)' > /dev/null; then
+              echo "Already on GitLab: ${name}"
+              continue
+            fi
+            file="${dir}/${name}"
+            echo "Copying ${name}."
+            gh api -H "Accept: application/octet-stream" \
+              "repos/${GITHUB_REPOSITORY}/releases/assets/${id}" > "$file"
+            encoded=$(printf '%s' "$name" | jq -sRr @uri)
+            gitlab_call "the upload of ${name}" \
+              --upload-file "$file" "${packages}/${encoded}"
+            link=$(jq -n --arg name "$name" --arg url "${packages}/${encoded}" \
+              '{name: $name, url: $url, link_type: "package"}')
+            gitlab_call "the release link for ${name}" -X POST \
+              -H "Content-Type: application/json" \
+              -d "$link" "${gitlab}/releases/${tag}/assets/links"
+            rm -f "$file"
+          done < <(jq -r '.assets[] | [(.id | tostring), .name] | @tsv' "$json")

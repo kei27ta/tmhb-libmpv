@@ -4,24 +4,51 @@ on:
   push:
     branches: ['**']
     tags: ['**']
+  delete:
   schedule:
     - cron: '0 18 * * *'
   workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+# One mirror run at a time: a later run pushes the newer state.
+concurrency:
+  group: mirror-to-gitlab
+  cancel-in-progress: false
 
 jobs:
   mirror:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
-      - name: Push all refs to GitLab
+      - name: Push all branches and tags to GitLab
         env:
           GITLAB_USERNAME: ${{ secrets.GITLAB_USERNAME }}
           GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
         run: |
-          git remote add gitlab "https://${GITLAB_USERNAME}:${GITLAB_TOKEN}@gitlab.com/${GITLAB_USERNAME}/${{ github.event.repository.name }}.git"
-          git push --force gitlab "refs/remotes/origin/*:refs/heads/*" 
-          git push --force gitlab --tags
+          set -eu
+          # The repository name from the runner's environment: the
+          # scheduled run's event payload carries no repository.
+          repo="${GITHUB_REPOSITORY#*/}"
+          # origin/HEAD is a pointer, not a branch: pushed with the
+          # others it made a branch named HEAD on GitLab.
+          git remote set-head origin -d || true
+          # Guard the prune below: never mirror an empty or partial
+          # fetch (it would delete GitLab's branches).
+          count=$(git for-each-ref --format='%(refname)' refs/remotes/origin | wc -l)
+          if [ "$count" -eq 0 ] || ! git show-ref --verify --quiet refs/remotes/origin/main; then
+            echo "No branches fetched (or no main); not mirroring." >&2
+            exit 1
+          fi
+          git remote add gitlab "https://${GITLAB_USERNAME}:${GITLAB_TOKEN}@gitlab.com/${GITLAB_USERNAME}/${repo}.git"
+          # --prune: branches and tags deleted on GitHub (merged
+          # branches auto-deleted, say) are deleted on GitLab too, and
+          # the stray HEAD branch goes with them.
+          git push --force --prune gitlab \
+            "refs/remotes/origin/*:refs/heads/*" \
+            "refs/tags/*:refs/tags/*"
